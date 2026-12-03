@@ -8,6 +8,7 @@ use std::{
 pub mod config;
 pub mod core;
 mod flow;
+mod nvidia;
 pub mod packages;
 pub mod system;
 
