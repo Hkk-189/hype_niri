@@ -62,6 +62,8 @@ pub trait Runner {
     fn run_logged(&self, program: &str, args: &[&str], _log: &Path) -> Result<()> {
         self.run(program, args)
     }
+    /// While active, an interrupt must not stop commands: recovery has to finish.
+    fn cleanup(&self, _active: bool) {}
 }
 pub struct ProcessRunner;
 impl ProcessRunner {

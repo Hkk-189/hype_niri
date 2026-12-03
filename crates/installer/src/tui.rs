@@ -308,6 +308,8 @@ struct Screen {
     terminal: TerminalBackend,
     active: bool,
     interrupted: Arc<AtomicBool>,
+    /// Set while recovery runs: interrupts are remembered but not acted on.
+    cleaning: std::cell::Cell<bool>,
     signals: Vec<signal_hook::SigId>,
 }
 
@@ -317,6 +319,7 @@ impl Screen {
             terminal: Terminal::new(CrosstermBackend::new(TerminalOutput(Some(io::stdout()))))?,
             active: false,
             interrupted: Arc::new(AtomicBool::new(false)),
+            cleaning: Default::default(),
             signals: Vec::new(),
         };
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -350,6 +353,9 @@ impl Screen {
     }
 
     fn check_interrupt(&self) -> Result<()> {
+        if self.cleaning.get() {
+            return Ok(());
+        }
         if self.interrupted.load(Ordering::Relaxed) {
             return Err(error("Installation interrupted"));
         }
@@ -868,8 +874,13 @@ impl TuiRunner {
                 let status = child.try_wait()?;
                 {
                     let mut ui = self.0.borrow_mut();
-                    read(&mut ui, status.is_some())?;
-                    ui.draw(view::Page::Progress(view::Prompt::Working))?;
+                    let shown = read(&mut ui, status.is_some())
+                        .map_err(Into::into)
+                        .and_then(|()| ui.draw(view::Page::Progress(view::Prompt::Working)));
+                    // A lost terminal must not stop recovery.
+                    if !ui.screen.cleaning.get() {
+                        shown?;
+                    }
                 }
                 if let Some(status) = status {
                     return if stopping {
@@ -886,6 +897,7 @@ impl TuiRunner {
                 match key {
                     Ok(Some(key)) => self.0.borrow_mut().navigate_log(key),
                     Ok(None) => {}
+                    Err(_) if self.0.borrow().screen.cleaning.get() => std::thread::sleep(POLL),
                     Err(_) => {
                         unsafe { libc::kill(0, libc::SIGINT) };
                         self.0
@@ -1069,6 +1081,10 @@ impl Runner for TuiRunner {
 
     fn confirm(&self, prompt: &str) -> Result<bool> {
         self.0.borrow_mut().confirm(prompt, false)
+    }
+
+    fn cleanup(&self, active: bool) {
+        self.0.borrow().screen.cleaning.set(active);
     }
 
     fn confirm_explicit(&self, prompt: &str) -> Result<bool> {

@@ -242,7 +242,8 @@ impl Installer {
         }
     }
 
-    /// Removes only the NVIDIA packages this run added.
+    /// Removes only the NVIDIA packages this run added. Runs to completion even
+    /// after the user interrupts, since stopping here can break the next boot.
     fn roll_back_nvidia(
         &self,
         before: &BTreeSet<String>,
@@ -254,7 +255,17 @@ impl Installer {
             "NVIDIA driver installation failed: {cause}. Log: {}",
             log.display()
         );
-        let mut remove = packages.join(" ");
+        // If the added set stays unknown, suggest only what is installed and new.
+        let candidates: Vec<_> = packages
+            .iter()
+            .copied()
+            .filter(|name| !before.contains(*name))
+            .collect();
+        let mut recovery = format!(
+            "sudo pacman -Rns $(pacman -Qq {}); sudo mkinitcpio -P",
+            candidates.join(" ")
+        );
+        self.runner.cleanup(true);
         let removed = self.installed_packages().and_then(|after| {
             let added: Vec<_> = after
                 .difference(before)
@@ -264,23 +275,25 @@ impl Installer {
             if added.is_empty() {
                 return Ok(());
             }
-            remove = added.join(" ");
+            recovery = format!("sudo pacman -Rns {}; sudo mkinitcpio -P", added.join(" "));
             let mut args = vec!["pacman", "-Rns", "--noconfirm"];
             args.extend(added);
             self.command("sudo", &args)?;
+            recovery = "sudo mkinitcpio -P".to_owned();
             // An initramfs built meanwhile may still blacklist nouveau.
             if self.runner.available("mkinitcpio") {
                 self.command("sudo", &["mkinitcpio", "-P"])?;
             }
             Ok(())
         });
+        self.runner.cleanup(false);
         match removed {
             Ok(()) => notice(format!(
                 "{failed}. The changes were undone and the previous graphics driver is kept."
             )),
             Err(removal) => NvidiaNotice {
                 message: format!(
-                    "{failed}. Undoing it also failed ({removal}), so do not reboot. First run: sudo pacman -Rns {remove} && sudo mkinitcpio -P"
+                    "{failed}. Undoing it also failed ({removal}), so do not reboot. First run: {recovery}"
                 ),
                 reboot_unsafe: true,
             },
@@ -303,12 +316,28 @@ mod tests {
         calls: Vec<String>,
         replies: HashMap<String, VecDeque<(i32, String)>>,
         failures: Vec<String>,
+        interrupt_on: Option<String>,
+        interrupted: bool,
+        cleaning: bool,
     }
     struct Fake(Rc<RefCell<State>>);
     impl Runner for Fake {
         fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
             let call = format!("{program} {}", args.join(" "));
             let mut state = self.0.borrow_mut();
+            if state
+                .interrupt_on
+                .as_ref()
+                .is_some_and(|p| call.starts_with(p))
+            {
+                state.interrupt_on = None;
+                state.interrupted = true;
+                state.calls.push(call);
+                return Err(crate::error("Installation interrupted"));
+            }
+            if state.interrupted && !state.cleaning {
+                return Err(crate::error("Installation interrupted"));
+            }
             state.calls.push(call.clone());
             let (code, stdout) = state
                 .replies
@@ -343,6 +372,9 @@ mod tests {
             true
         }
         fn message(&self, _: std::fmt::Arguments<'_>, _: bool) {}
+        fn cleanup(&self, active: bool) {
+            self.0.borrow_mut().cleaning = active;
+        }
     }
 
     struct Fixture {
@@ -707,7 +739,7 @@ mod tests {
             f.setup();
             let notice = f.notice();
             assert!(notice.reboot_unsafe, "{broken}");
-            for part in ["do not reboot", "sudo pacman -Rns", "hype-niri-nvidia-"] {
+            for part in ["do not reboot", "sudo mkinitcpio -P", "hype-niri-nvidia-"] {
                 assert!(
                     notice.message.contains(part),
                     "{broken}: {}",
@@ -715,6 +747,46 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn interrupted_driver_install_still_rolls_back() {
+        let mut f = machine(BOTH, "base\n", AFTER);
+        f.state.borrow_mut().interrupt_on = Some(DRIVER.into());
+        f.setup();
+        assert_eq!(f.calls(REMOVE).len(), 1);
+        assert_eq!(f.calls("sudo mkinitcpio -P").len(), 1);
+        assert!(!f.notice().reboot_unsafe);
+        assert!(!f.state.borrow().cleaning);
+    }
+    #[test]
+    fn initramfs_failure_does_not_ask_to_remove_removed_packages() {
+        let mut f = machine(BOTH, "base\n", AFTER);
+        f.fail(DRIVER);
+        f.fail("sudo mkinitcpio -P");
+        f.setup();
+        let message = &f.notice().message;
+        assert!(f.notice().reboot_unsafe);
+        assert!(message.contains("do not reboot"), "{message}");
+        assert!(
+            message.ends_with("First run: sudo mkinitcpio -P"),
+            "{message}"
+        );
+        assert!(!message.contains("pacman -Rns"), "{message}");
+    }
+    #[test]
+    fn unknown_state_recovery_spares_preexisting_and_missing_packages() {
+        let mut f = Fixture::card("0x28e0");
+        f.reply("pacman -Qq", 0, "base\nnvidia-utils\n");
+        f.reply("pacman -Qq", 1, "");
+        f.fail(DRIVER);
+        f.setup();
+        let message = &f.notice().message;
+        assert!(
+            message.contains(
+                "sudo pacman -Rns $(pacman -Qq nvidia-open-dkms libva-nvidia-driver); sudo mkinitcpio -P"
+            ),
+            "{message}"
+        );
     }
     #[test]
     fn skip_records_notice() {
