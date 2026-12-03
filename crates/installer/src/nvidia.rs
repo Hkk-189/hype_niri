@@ -139,6 +139,37 @@ impl Installer {
     }
 }
 
+/// Ignores Ctrl+C, terminal hangup and termination until dropped, so the
+/// installer cannot exit between adding the driver and rolling it back.
+/// Child commands inherit the ignored signals. The TUI's own handlers return
+/// on drop.
+struct HoldSignals(Vec<(libc::c_int, libc::sigaction)>);
+
+impl HoldSignals {
+    fn new() -> Self {
+        let mut saved = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+            unsafe {
+                let mut ignore: libc::sigaction = std::mem::zeroed();
+                ignore.sa_sigaction = libc::SIG_IGN;
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, &ignore, &mut previous) == 0 {
+                    saved.push((signal, previous));
+                }
+            }
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for HoldSignals {
+    fn drop(&mut self) {
+        for (signal, previous) in &self.0 {
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        }
+    }
+}
+
 fn notice(message: impl Into<String>) -> NvidiaNotice {
     NvidiaNotice {
         message: message.into(),
@@ -214,6 +245,10 @@ impl Installer {
             Driver::Legacy580 => &["nvidia-580xx-dkms", "nvidia-580xx-utils"],
             _ => &["nvidia-open-dkms", "nvidia-utils", "libva-nvidia-driver"],
         };
+        self.note(format_args!(
+            "Installing the NVIDIA driver. Ctrl+C is ignored until it is installed or undone."
+        ));
+        let _hold = HoldSignals::new();
         let installed = self.install_driver(driver, packages, &log).and_then(|()| {
             let status = self.output("dkms", &["status"])?;
             if status.success() && built_for_all(&status.stdout, kernels) {
@@ -317,6 +352,8 @@ mod tests {
         replies: HashMap<String, VecDeque<(i32, String)>>,
         failures: Vec<String>,
         interrupt_on: Option<String>,
+        /// A real signal sent to this process when a call starts with the prefix.
+        signal_on: Option<(String, libc::c_int)>,
         interrupted: bool,
         cleaning: bool,
     }
@@ -325,6 +362,12 @@ mod tests {
         fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
             let call = format!("{program} {}", args.join(" "));
             let mut state = self.0.borrow_mut();
+            let signal = state
+                .signal_on
+                .take_if(|(prefix, _)| call.starts_with(prefix.as_str()));
+            if let Some((_, signal)) = signal {
+                unsafe { libc::raise(signal) };
+            }
             if state
                 .interrupt_on
                 .as_ref()
@@ -377,13 +420,17 @@ mod tests {
         }
     }
 
+    // Signal dispositions are process-wide, so fixtures run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     struct Fixture {
+        _serial: std::sync::MutexGuard<'static, ()>,
         _dir: tempfile::TempDir,
         installer: Installer,
         state: Rc<RefCell<State>>,
     }
     impl Fixture {
         fn empty() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
             let dir = tempfile::tempdir().unwrap();
             let state = Rc::new(RefCell::new(State::default()));
             let installer = Installer {
@@ -397,6 +444,7 @@ mod tests {
                 runner: Box::new(Fake(state.clone())),
             };
             Self {
+                _serial: serial,
                 _dir: dir,
                 installer,
                 state,
@@ -787,6 +835,32 @@ mod tests {
             ),
             "{message}"
         );
+    }
+    fn ignored(signal: libc::c_int) -> bool {
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(signal, std::ptr::null(), &mut current) };
+        current.sa_sigaction == libc::SIG_IGN
+    }
+    #[test]
+    fn plain_ctrl_c_during_driver_install_still_rolls_back() {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut f = machine(BOTH, "base\n", AFTER);
+            f.state.borrow_mut().signal_on = Some((DRIVER.into(), signal));
+            f.fail(DRIVER);
+            f.setup();
+            assert_eq!(f.calls(REMOVE).len(), 1, "{signal}");
+            assert_eq!(f.calls("sudo mkinitcpio -P").len(), 1, "{signal}");
+            assert!(!ignored(signal), "{signal} must be restored after setup");
+        }
+    }
+    #[test]
+    fn ctrl_c_during_rollback_does_not_stop_it() {
+        let mut f = machine(BOTH, "base\n", AFTER);
+        f.fail(DRIVER);
+        f.state.borrow_mut().signal_on = Some((REMOVE.into(), libc::SIGINT));
+        f.setup();
+        assert_eq!(f.calls("sudo mkinitcpio -P").len(), 1);
+        assert!(!f.notice().reboot_unsafe);
     }
     #[test]
     fn skip_records_notice() {

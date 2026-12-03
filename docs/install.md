@@ -353,7 +353,7 @@ It changes nothing, and says why, when:
 - the GPUs need different drivers;
 - an installed kernel has no available headers package.
 
-It installs headers for every installed kernel, then checks with `dkms status` that the module was built for each one. If not, it removes the NVIDIA packages it added and the desktop install continues.
+It installs headers for every installed kernel, then checks with `dkms status` that the module was built for each one. If not, it removes the NVIDIA packages it added and the desktop install continues. Ctrl+C is ignored from the driver install until it is verified or undone, so an interrupt cannot leave the system half-installed.
 
 Run only this step with:
 
