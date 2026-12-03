@@ -291,10 +291,9 @@ impl Installer {
         cause: &str,
         log: &Path,
     ) -> NvidiaNotice {
-        let failed = format!(
-            "NVIDIA driver installation failed: {cause}. Log: {}",
-            log.display()
-        );
+        let failed = format!("NVIDIA driver installation failed: {cause}");
+        // On its own last line, so copying it picks up nothing else.
+        let log = format!("Log: {}", log.display());
         // If the added set stays unknown, suggest only what is installed and new.
         let candidates: Vec<_> = packages
             .iter()
@@ -327,11 +326,11 @@ impl Installer {
         });
         match removed {
             Ok(()) => notice(format!(
-                "{failed}. The changes were undone and the previous graphics driver is kept."
+                "{failed}. The changes were undone and the previous graphics driver is kept.\n{log}"
             )),
             Err(removal) => NvidiaNotice {
                 message: format!(
-                    "{failed}. Undoing it also failed ({removal}), so do not reboot. First run: {recovery}"
+                    "{failed}. Undoing it also failed ({removal}), so do not reboot. First run: {recovery}\n{log}"
                 ),
                 reboot_unsafe: true,
             },
@@ -820,7 +819,11 @@ mod tests {
         assert!(f.notice().reboot_unsafe);
         assert!(message.contains("do not reboot"), "{message}");
         assert!(
-            message.ends_with("First run: sudo mkinitcpio -P"),
+            message
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("First run: sudo mkinitcpio -P"),
             "{message}"
         );
         assert!(!message.contains("pacman -Rns"), "{message}");
@@ -865,6 +868,28 @@ mod tests {
         f.setup();
         assert_eq!(f.calls("sudo mkinitcpio -P").len(), 1);
         assert!(!f.notice().reboot_unsafe);
+    }
+    #[test]
+    fn log_path_is_the_whole_last_line() {
+        for removal_fails in [false, true] {
+            let mut f = machine(BOTH, "base\n", AFTER);
+            f.fail(DRIVER);
+            if removal_fails {
+                f.fail(REMOVE);
+            }
+            f.setup();
+            let message = &f.notice().message;
+            let last = message.lines().last().unwrap();
+            let path = last
+                .strip_prefix("Log: ")
+                .unwrap_or_else(|| panic!("{message}"));
+            assert!(path.ends_with(".log"), "{message}");
+            assert!(std::path::Path::new(path).is_file(), "{message}");
+            assert!(
+                !message.lines().any(|l| l != last && l.contains("Log:")),
+                "{message}"
+            );
+        }
     }
     #[test]
     fn skip_records_notice() {
