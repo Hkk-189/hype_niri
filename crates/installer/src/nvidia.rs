@@ -248,7 +248,8 @@ impl Installer {
         self.note(format_args!(
             "Installing the NVIDIA driver. Ctrl+C is ignored until it is installed or undone."
         ));
-        let _hold = HoldSignals::new();
+        self.runner.shield(true)?;
+        let hold = HoldSignals::new();
         let installed = self.install_driver(driver, packages, &log).and_then(|()| {
             let status = self.output("dkms", &["status"])?;
             if status.success() && built_for_all(&status.stdout, kernels) {
@@ -257,17 +258,21 @@ impl Installer {
                 Err(error("DKMS did not build the module for every kernel"))
             }
         });
-        Ok(match installed {
+        let result = match installed {
             Ok(()) => notice(format!("Installed {}.", packages.join(", "))),
             Err(cause) => self.roll_back_nvidia(&before, packages, &cause.to_string(), &log),
-        })
+        };
+        drop(hold);
+        let _ = self.runner.shield(false);
+        Ok(result)
     }
 
     fn install_driver(&self, driver: Driver, packages: &[&str], log: &Path) -> Result<()> {
         if driver == Driver::Legacy580 {
             let aur: Vec<_> = packages.iter().map(|name| format!("aur/{name}")).collect();
             let mut args = vec!["-S", "--aur", "--needed"];
-            args.extend(self.aur_answers());
+            // Shielded commands cannot read the terminal, so yay must not ask.
+            args.extend(crate::packages::AUR_ANSWERS);
             args.extend(aur.iter().map(String::as_str));
             self.runner.run_logged("yay", &args, log)
         } else {
@@ -300,7 +305,6 @@ impl Installer {
             "sudo pacman -Rns $(pacman -Qq {}); sudo mkinitcpio -P",
             candidates.join(" ")
         );
-        self.runner.cleanup(true);
         let removed = self.installed_packages().and_then(|after| {
             let added: Vec<_> = after
                 .difference(before)
@@ -321,7 +325,6 @@ impl Installer {
             }
             Ok(())
         });
-        self.runner.cleanup(false);
         match removed {
             Ok(()) => notice(format!(
                 "{failed}. The changes were undone and the previous graphics driver is kept."
@@ -415,8 +418,9 @@ mod tests {
             true
         }
         fn message(&self, _: std::fmt::Arguments<'_>, _: bool) {}
-        fn cleanup(&self, active: bool) {
+        fn shield(&self, active: bool) -> Result<()> {
             self.0.borrow_mut().cleaning = active;
+            Ok(())
         }
     }
 

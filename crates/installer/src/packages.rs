@@ -1,7 +1,7 @@
 use crate::{Installer, Result, error};
 use std::{collections::HashSet, fs, io::Write};
 
-const AUR_ANSWERS: &[&str] = &[
+pub(crate) const AUR_ANSWERS: &[&str] = &[
     "--noconfirm",
     "--answerclean",
     "None",
@@ -21,7 +21,7 @@ impl Installer {
         }
     }
 
-    pub(crate) fn aur_answers(&self) -> &'static [&'static str] {
+    fn aur_answers(&self) -> &'static [&'static str] {
         if self.runner.unattended() {
             AUR_ANSWERS
         } else {

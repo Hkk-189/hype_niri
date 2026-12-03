@@ -31,7 +31,6 @@ use std::{
 mod view;
 
 const POLL: Duration = Duration::from_millis(100);
-const SUDO_REFRESH: Duration = Duration::from_secs(60);
 const PROMPT: &str = "[hype-niri password]";
 const MAX_PASSWORD: usize = 256;
 
@@ -446,7 +445,7 @@ struct Ui {
     step_started: Instant,
     activity: String,
     replace_last: bool,
-    keep_alive: Option<KeepAlive>,
+    keep_alive: Option<hype_install::KeepAlive>,
 }
 
 impl Ui {
@@ -499,7 +498,8 @@ impl Ui {
     }
 
     fn keep_sudo_alive(&mut self) {
-        self.keep_alive.get_or_insert_with(KeepAlive::start);
+        self.keep_alive
+            .get_or_insert_with(hype_install::KeepAlive::start);
     }
 
     fn working(&mut self, title: &str, message: &str) -> Result<()> {
@@ -701,47 +701,6 @@ impl Ui {
     }
 }
 
-struct KeepAlive {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl KeepAlive {
-    fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = std::thread::spawn(move || {
-            let mut waited = Duration::ZERO;
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(POLL);
-                waited += POLL;
-                if waited >= SUDO_REFRESH {
-                    waited = Duration::ZERO;
-                    let _ = Command::new("sudo")
-                        .args(["-n", "-v"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-        });
-        Self {
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for KeepAlive {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 fn wipe(text: &mut String) {
     let bytes = unsafe { text.as_mut_vec() };
     bytes.clear();
@@ -750,9 +709,8 @@ fn wipe(text: &mut String) {
 }
 
 fn command(program: &str, args: &[&str]) -> Command {
-    let mut command = Command::new(program);
+    let mut command = hype_install::spawn_command(program, args);
     command
-        .args(args)
         .stdin(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
     command
@@ -1083,8 +1041,10 @@ impl Runner for TuiRunner {
         self.0.borrow_mut().confirm(prompt, false)
     }
 
-    fn cleanup(&self, active: bool) {
+    fn shield(&self, active: bool) -> Result<()> {
         self.0.borrow().screen.cleaning.set(active);
+        hype_install::set_shielded(active);
+        Ok(())
     }
 
     fn confirm_explicit(&self, prompt: &str) -> Result<bool> {

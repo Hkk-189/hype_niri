@@ -355,6 +355,8 @@ It changes nothing, and says why, when:
 
 It installs headers for every installed kernel, then checks with `dkms status` that the module was built for each one. If not, it removes the NVIDIA packages it added and the desktop install continues. Ctrl+C is ignored from the driver install until it is verified or undone, so an interrupt cannot leave the system half-installed.
 
+`tests/nvidia-sim.sh` runs this step in a throwaway Docker container against real Arch packages and a real DKMS build, using fake or real GPU IDs.
+
 Run only this step with:
 
 ```bash

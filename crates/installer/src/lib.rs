@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt;
 use std::{
     fs::File,
     io::{self, IsTerminal, Read, Write},
@@ -62,9 +63,99 @@ pub trait Runner {
     fn run_logged(&self, program: &str, args: &[&str], _log: &Path) -> Result<()> {
         self.run(program, args)
     }
-    /// While active, an interrupt must not stop commands: recovery has to finish.
-    fn cleanup(&self, _active: bool) {}
+    /// While active, interrupts and a lost terminal must not stop commands,
+    /// so a half-installed driver can still be verified or undone.
+    fn shield(&self, _active: bool) -> Result<()> {
+        Ok(())
+    }
 }
+
+static SHIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_shielded(active: bool) {
+    SHIELDED.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn shielded() -> bool {
+    SHIELDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A shielded command cannot read the terminal, so sudo and yay must not ask.
+pub fn no_prompt<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = args.to_vec();
+    match program {
+        "sudo" if args.first() != Some(&"-n") => args.insert(0, "-n"),
+        "yay" if !args.contains(&"--sudoflags") => {
+            let at = 1.min(args.len());
+            args.splice(at..at, ["--sudoflags", "-n"]);
+        }
+        _ => {}
+    }
+    args
+}
+
+/// Starts commands outside the terminal's foreground process group while
+/// shielded, so Ctrl+C cannot kill a DKMS build and leave pacman waiting.
+pub fn spawn_command(program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    if shielded() {
+        command
+            .args(no_prompt(program, args))
+            .process_group(0)
+            .stdin(Stdio::null());
+    } else {
+        command.args(args).stdin(Stdio::inherit());
+    }
+    command
+}
+
+/// Renews the sudo login every minute until dropped.
+pub struct KeepAlive {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeepAlive {
+    pub fn start() -> Self {
+        use std::sync::atomic::Ordering;
+        const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+        const SUDO_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut waited = std::time::Duration::ZERO;
+            while !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(POLL);
+                waited += POLL;
+                if waited >= SUDO_REFRESH {
+                    waited = std::time::Duration::ZERO;
+                    let _ = Command::new("sudo")
+                        .args(["-n", "-v"])
+                        .process_group(0)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+static PLAIN_KEEP_ALIVE: std::sync::Mutex<Option<KeepAlive>> = std::sync::Mutex::new(None);
 pub struct ProcessRunner;
 impl ProcessRunner {
     fn read_input(prompt: &str, default: Option<&str>) -> Result<String> {
@@ -117,9 +208,7 @@ impl Runner for ProcessRunner {
         let file = Arc::new(Mutex::new(
             OpenOptions::new().create(true).append(true).open(log)?,
         ));
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::inherit())
+        let mut child = spawn_command(program, args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -165,7 +254,7 @@ impl Runner for ProcessRunner {
         }
     }
     fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        let output = Command::new(program).args(args).output()?;
+        let output = spawn_command(program, args).stdin(Stdio::null()).output()?;
         Ok(CommandOutput {
             code: output.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -173,10 +262,7 @@ impl Runner for ProcessRunner {
         })
     }
     fn run(&self, program: &str, args: &[&str]) -> Result<()> {
-        let status = Command::new(program)
-            .args(args)
-            .stdin(Stdio::inherit())
-            .status()?;
+        let status = spawn_command(program, args).status()?;
         if status.success() {
             Ok(())
         } else {
@@ -201,6 +287,18 @@ impl Runner for ProcessRunner {
     }
     fn available(&self, program: &str) -> bool {
         available(program)
+    }
+    fn shield(&self, active: bool) -> Result<()> {
+        let mut keep_alive = PLAIN_KEEP_ALIVE.lock().unwrap_or_else(|p| p.into_inner());
+        if active {
+            // Ask for the password now: a shielded sudo cannot prompt.
+            self.run("sudo", &["-v"])?;
+            *keep_alive = Some(KeepAlive::start());
+        } else {
+            keep_alive.take();
+        }
+        set_shielded(active);
+        Ok(())
     }
 }
 pub fn available(program: &str) -> bool {
@@ -304,6 +402,35 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shielded_commands_leave_the_terminal_process_group() {
+        let group = |runner: &ProcessRunner| {
+            let reply = runner
+                .output("sh", &["-c", "cut -d' ' -f5 /proc/$$/stat"])
+                .unwrap();
+            reply.stdout.trim().parse::<i32>().unwrap()
+        };
+        let own = unsafe { libc::getpgrp() };
+        assert_eq!(group(&ProcessRunner), own);
+        set_shielded(true);
+        let shielded = group(&ProcessRunner);
+        set_shielded(false);
+        assert_ne!(shielded, own, "Ctrl+C would still reach the command");
+        assert_eq!(group(&ProcessRunner), own);
+    }
+    #[test]
+    fn shielded_sudo_and_yay_never_prompt() {
+        assert_eq!(
+            no_prompt("sudo", &["pacman", "-Rns", "x"]),
+            ["-n", "pacman", "-Rns", "x"]
+        );
+        assert_eq!(no_prompt("sudo", &["-n", "-v"]), ["-n", "-v"]);
+        assert_eq!(
+            no_prompt("yay", &["-S", "--aur", "x"]),
+            ["-S", "--sudoflags", "-n", "--aur", "x"]
+        );
+        assert_eq!(no_prompt("dkms", &["status"]), ["status"]);
+    }
     #[test]
     fn failed_command_does_not_look_successful() {
         assert!(
