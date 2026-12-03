@@ -149,6 +149,7 @@ impl Fixture {
                 fixture: dir.path().into(),
             }),
             build_dir: None,
+            nvidia: None,
             optional_groups: Some(
                 [
                     "bluetooth",
