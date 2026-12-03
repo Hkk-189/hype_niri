@@ -470,6 +470,7 @@ mod tests {
             root: root.path().join("system"),
             backup: None,
             build_dir: None,
+            nvidia: None,
             optional_groups: None,
             runner: Box::new(Fake {
                 yes,

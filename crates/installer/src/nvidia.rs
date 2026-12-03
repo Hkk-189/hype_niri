@@ -1,5 +1,5 @@
-use crate::{Installer, Result};
-use std::{fs, io::ErrorKind};
+use crate::{Installer, NvidiaNotice, Result, error};
+use std::{collections::BTreeSet, fs, io::ErrorKind, path::Path};
 
 /// First PCI device ID of Turing, the oldest generation the open modules support.
 const OPEN_MIN: u16 = 0x1E00;
@@ -139,6 +139,155 @@ impl Installer {
     }
 }
 
+fn notice(message: impl Into<String>) -> NvidiaNotice {
+    NvidiaNotice {
+        message: message.into(),
+        reboot_unsafe: false,
+    }
+}
+
+/// Every kernel needs a built and installed module, or it boots without one
+/// while the driver packages keep nouveau blacklisted.
+fn built_for_all(status: &str, kernels: &[Kernel]) -> bool {
+    kernels.iter().all(|kernel| {
+        status.lines().any(|line| {
+            line.starts_with("nvidia/")
+                && line.split(',').nth(1).map(str::trim) == Some(kernel.release.as_str())
+                && line
+                    .rsplit_once(": ")
+                    .is_some_and(|(_, state)| state.starts_with("installed"))
+        })
+    })
+}
+
+impl Installer {
+    /// Installs the matching NVIDIA driver. A driver problem is recorded in
+    /// `self.nvidia` and never fails the desktop install.
+    pub fn setup_nvidia(&mut self) -> Result<()> {
+        let outcome = self.nvidia_decision().and_then(|decision| match decision {
+            Decision::NoGpu => Ok(None),
+            Decision::Skip(reason) => Ok(Some(notice(reason))),
+            Decision::Install { driver, kernels } => {
+                self.install_nvidia(driver, &kernels).map(Some)
+            }
+        });
+        // Errors that reach here happened before any driver package was added.
+        self.nvidia = outcome.unwrap_or_else(|cause| {
+            Some(notice(format!("NVIDIA driver setup was skipped: {cause}")))
+        });
+        if let Some(result) = &self.nvidia {
+            self.warn(format_args!("{}", result.message));
+        }
+        Ok(())
+    }
+
+    fn installed_packages(&self) -> Result<BTreeSet<String>> {
+        let listed = self.output("pacman", &["-Qq"])?;
+        if !listed.success() {
+            return Err(error("Could not list installed packages"));
+        }
+        Ok(listed.stdout.lines().map(str::to_owned).collect())
+    }
+
+    fn install_nvidia(&self, driver: Driver, kernels: &[Kernel]) -> Result<NvidiaNotice> {
+        let mut headers = Vec::new();
+        for kernel in kernels {
+            // Headers outside the repos were already found installed.
+            if self.output("pacman", &["-Si", &kernel.headers])?.success() {
+                headers.push(kernel.headers.as_str());
+            }
+        }
+        if !headers.is_empty() {
+            let mut args = vec!["pacman", "-S", "--needed", "--noconfirm"];
+            args.extend(headers);
+            self.command("sudo", &args)?;
+        }
+        let before = self.installed_packages()?;
+        let log = tempfile::Builder::new()
+            .prefix("hype-niri-nvidia-")
+            .suffix(".log")
+            .tempfile()?
+            .keep()
+            .map_err(|cause| cause.error)?
+            .1;
+        let packages: &[&str] = match driver {
+            Driver::Legacy580 => &["nvidia-580xx-dkms", "nvidia-580xx-utils"],
+            _ => &["nvidia-open-dkms", "nvidia-utils", "libva-nvidia-driver"],
+        };
+        let installed = self.install_driver(driver, packages, &log).and_then(|()| {
+            let status = self.output("dkms", &["status"])?;
+            if status.success() && built_for_all(&status.stdout, kernels) {
+                Ok(())
+            } else {
+                Err(error("DKMS did not build the module for every kernel"))
+            }
+        });
+        Ok(match installed {
+            Ok(()) => notice(format!("Installed {}.", packages.join(", "))),
+            Err(cause) => self.roll_back_nvidia(&before, packages, &cause.to_string(), &log),
+        })
+    }
+
+    fn install_driver(&self, driver: Driver, packages: &[&str], log: &Path) -> Result<()> {
+        if driver == Driver::Legacy580 {
+            let aur: Vec<_> = packages.iter().map(|name| format!("aur/{name}")).collect();
+            let mut args = vec!["-S", "--aur", "--needed"];
+            args.extend(self.aur_answers());
+            args.extend(aur.iter().map(String::as_str));
+            self.runner.run_logged("yay", &args, log)
+        } else {
+            let mut args = vec!["pacman", "-S", "--needed", "--noconfirm"];
+            args.extend(packages);
+            self.runner.run_logged("sudo", &args, log)
+        }
+    }
+
+    /// Removes only the NVIDIA packages this run added.
+    fn roll_back_nvidia(
+        &self,
+        before: &BTreeSet<String>,
+        packages: &[&str],
+        cause: &str,
+        log: &Path,
+    ) -> NvidiaNotice {
+        let failed = format!(
+            "NVIDIA driver installation failed: {cause}. Log: {}",
+            log.display()
+        );
+        let mut remove = packages.join(" ");
+        let removed = self.installed_packages().and_then(|after| {
+            let added: Vec<_> = after
+                .difference(before)
+                .map(String::as_str)
+                .filter(|name| name.starts_with("nvidia") || name.starts_with("libva-nvidia"))
+                .collect();
+            if added.is_empty() {
+                return Ok(());
+            }
+            remove = added.join(" ");
+            let mut args = vec!["pacman", "-Rns", "--noconfirm"];
+            args.extend(added);
+            self.command("sudo", &args)?;
+            // An initramfs built meanwhile may still blacklist nouveau.
+            if self.runner.available("mkinitcpio") {
+                self.command("sudo", &["mkinitcpio", "-P"])?;
+            }
+            Ok(())
+        });
+        match removed {
+            Ok(()) => notice(format!(
+                "{failed}. The changes were undone and the previous graphics driver is kept."
+            )),
+            Err(removal) => NvidiaNotice {
+                message: format!(
+                    "{failed}. Undoing it also failed ({removal}), so do not reboot. First run: sudo pacman -Rns {remove} && sudo mkinitcpio -P"
+                ),
+                reboot_unsafe: true,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +302,7 @@ mod tests {
     struct State {
         calls: Vec<String>,
         replies: HashMap<String, VecDeque<(i32, String)>>,
+        failures: Vec<String>,
     }
     struct Fake(Rc<RefCell<State>>);
     impl Runner for Fake {
@@ -175,7 +325,9 @@ mod tests {
             })
         }
         fn run(&self, program: &str, args: &[&str]) -> Result<()> {
-            if self.output(program, args)?.success() {
+            let call = format!("{program} {}", args.join(" "));
+            let failed = self.0.borrow().failures.iter().any(|f| call.starts_with(f));
+            if self.output(program, args)?.success() && !failed {
                 Ok(())
             } else {
                 Err(crate::error(format!("{program} failed")))
@@ -208,6 +360,7 @@ mod tests {
                 root: dir.path().join("system"),
                 backup: None,
                 build_dir: None,
+                nvidia: None,
                 optional_groups: Some(Vec::new()),
                 runner: Box::new(Fake(state.clone())),
             };
@@ -401,5 +554,186 @@ mod tests {
                 ("7.0-hardened", "linux-hardened-headers")
             ]
         );
+    }
+
+    const DRIVER: &str = "sudo pacman -S --needed --noconfirm nvidia-open-dkms";
+    const REMOVE: &str = "sudo pacman -Rns";
+    const BOTH: &str = "nvidia/620.73.04, 7.0-arch, x86_64: installed\n\
+                        nvidia/620.73.04, 7.0-hardened, x86_64: installed\n";
+
+    /// Two kernels; `pacman -Qq` answers `before` and then `after`.
+    fn machine(dkms: &str, before: &str, after: &str) -> Fixture {
+        let f = Fixture::card("0x28e0");
+        f.kernel("7.0-hardened", "linux-hardened");
+        f.reply("dkms status", 0, dkms);
+        f.reply("pacman -Qq", 0, before);
+        f.reply("pacman -Qq", 0, after);
+        f
+    }
+    const AFTER: &str = "dkms\nlibva-nvidia-driver\nnvidia-open-dkms\nnvidia-utils\n";
+
+    impl Fixture {
+        fn setup(&mut self) {
+            self.installer.setup_nvidia().unwrap();
+        }
+        fn fail(&self, prefix: &str) {
+            self.state.borrow_mut().failures.push(prefix.into());
+        }
+        fn calls(&self, prefix: &str) -> Vec<String> {
+            let state = self.state.borrow();
+            let found = state.calls.iter().filter(|c| c.starts_with(prefix));
+            found.cloned().collect()
+        }
+        fn position(&self, prefix: &str) -> usize {
+            let state = self.state.borrow();
+            let found = state.calls.iter().position(|c| c.starts_with(prefix));
+            found.unwrap_or_else(|| panic!("no call {prefix}: {:?}", state.calls))
+        }
+        fn notice(&self) -> &crate::NvidiaNotice {
+            self.installer.nvidia.as_ref().expect("a notice")
+        }
+    }
+
+    #[test]
+    fn open_install_succeeds() {
+        let mut f = machine(BOTH, "base\n", AFTER);
+        f.setup();
+        let headers = "sudo pacman -S --needed --noconfirm linux-headers linux-hardened-headers";
+        assert!(f.position(headers) < f.position(DRIVER));
+        assert_eq!(
+            f.calls(DRIVER),
+            [format!("{DRIVER} nvidia-utils libva-nvidia-driver")]
+        );
+        assert!(f.calls(REMOVE).is_empty());
+        assert!(!f.notice().reboot_unsafe);
+    }
+    #[test]
+    fn legacy_uses_aur() {
+        let mut f = Fixture::card("0x1b80");
+        f.reply(
+            "dkms status",
+            0,
+            "nvidia/580.1, 7.0-arch, x86_64: installed\n",
+        );
+        f.setup();
+        let calls = f.calls("yay -S --aur --needed");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].ends_with("aur/nvidia-580xx-dkms aur/nvidia-580xx-utils"));
+        assert!(f.calls(REMOVE).is_empty());
+    }
+    #[test]
+    fn repo_less_installed_headers_are_not_reinstalled() {
+        let mut f = Fixture::card("0x28e0");
+        f.reply("pacman -Si linux-headers", 1, "");
+        f.reply("dkms status", 0, BOTH);
+        f.setup();
+        assert!(
+            f.calls("sudo pacman -S --needed --noconfirm linux-headers")
+                .is_empty()
+        );
+        assert_eq!(f.calls(DRIVER).len(), 1);
+    }
+    #[test]
+    fn dkms_suffix_is_installed() {
+        let status = BOTH.replace(": installed\n", ": installed (Original modules exist)\n");
+        let mut f = machine(&status, "base\n", AFTER);
+        f.setup();
+        assert!(f.calls(REMOVE).is_empty());
+    }
+    #[test]
+    fn dkms_not_installed_rolls_back() {
+        let first = "nvidia/620.73.04, 7.0-arch, x86_64: installed\n";
+        for second in ["built", "added", ""] {
+            let mut status = first.to_owned();
+            if !second.is_empty() {
+                status += &format!("nvidia/620.73.04, 7.0-hardened, x86_64: {second}\n");
+            }
+            let mut f = machine(&status, "base\n", AFTER);
+            f.setup();
+            assert!(
+                f.position(REMOVE) < f.position("sudo mkinitcpio -P"),
+                "{second}"
+            );
+            assert!(!f.notice().reboot_unsafe);
+        }
+    }
+    #[test]
+    fn other_module_does_not_count() {
+        let status = BOTH.replace("nvidia/", "v4l2loopback/");
+        let mut f = machine(&status, "base\n", AFTER);
+        f.setup();
+        assert_eq!(f.calls(REMOVE).len(), 1);
+    }
+    #[test]
+    fn headers_failure_touches_no_driver() {
+        let mut f = machine(BOTH, "base\n", AFTER);
+        f.fail("sudo pacman -S --needed --noconfirm linux-headers");
+        f.setup();
+        assert!(f.calls(DRIVER).is_empty());
+        assert!(f.calls(REMOVE).is_empty());
+        assert!(!f.notice().reboot_unsafe);
+    }
+    #[test]
+    fn rollback_keeps_preexisting_utils() {
+        let mut f = machine(BOTH, "base\nnvidia-utils\n", AFTER);
+        f.fail(DRIVER);
+        f.setup();
+        assert_eq!(
+            f.calls(REMOVE),
+            ["sudo pacman -Rns --noconfirm libva-nvidia-driver nvidia-open-dkms"]
+        );
+    }
+    #[test]
+    fn nothing_added_means_no_removal() {
+        let mut f = machine(BOTH, "base\n", "base\n");
+        f.fail(DRIVER);
+        f.setup();
+        assert!(f.calls(REMOVE).is_empty());
+        assert!(!f.notice().reboot_unsafe);
+    }
+    #[test]
+    fn failed_rollback_forbids_reboot() {
+        for broken in ["removal", "initramfs", "query"] {
+            let mut f = Fixture::card("0x28e0");
+            f.reply("pacman -Qq", 0, "base\n");
+            let after = if broken == "query" { 1 } else { 0 };
+            f.reply("pacman -Qq", after, AFTER);
+            f.fail(DRIVER);
+            match broken {
+                "removal" => f.fail(REMOVE),
+                "initramfs" => f.fail("sudo mkinitcpio -P"),
+                _ => {}
+            }
+            f.setup();
+            let notice = f.notice();
+            assert!(notice.reboot_unsafe, "{broken}");
+            for part in ["do not reboot", "sudo pacman -Rns", "hype-niri-nvidia-"] {
+                assert!(
+                    notice.message.contains(part),
+                    "{broken}: {}",
+                    notice.message
+                );
+            }
+        }
+    }
+    #[test]
+    fn skip_records_notice() {
+        let mut f = Fixture::card("0x128b");
+        f.setup();
+        assert!(f.notice().message.contains("nouveau"));
+        assert!(!f.mutated());
+    }
+    #[test]
+    fn detection_error_is_a_notice() {
+        let mut f = Fixture::card("not-an-id");
+        f.setup();
+        assert!(!f.notice().reboot_unsafe);
+        assert!(!f.mutated());
+    }
+    #[test]
+    fn no_gpu_is_silent() {
+        let mut f = Fixture::empty();
+        f.setup();
+        assert!(f.installer.nvidia.is_none());
     }
 }

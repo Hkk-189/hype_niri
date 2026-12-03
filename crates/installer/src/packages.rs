@@ -21,7 +21,7 @@ impl Installer {
         }
     }
 
-    fn aur_answers(&self) -> &'static [&'static str] {
+    pub(crate) fn aur_answers(&self) -> &'static [&'static str] {
         if self.runner.unattended() {
             AUR_ANSWERS
         } else {
@@ -473,6 +473,7 @@ mod tests {
             root: root.path().join("system"),
             backup: None,
             build_dir: None,
+            nvidia: None,
             optional_groups: Some(Vec::new()),
             runner: Box::new(Fake {
                 calls: calls.clone(),

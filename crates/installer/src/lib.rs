@@ -214,6 +214,11 @@ pub fn available(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(p.join(program))))
 }
+/// What happened to the NVIDIA driver, repeated in the final summary.
+pub struct NvidiaNotice {
+    pub message: String,
+    pub reboot_unsafe: bool,
+}
 pub struct Installer {
     pub source: PathBuf,
     pub home: PathBuf,
@@ -223,6 +228,7 @@ pub struct Installer {
     /// None means package groups have not been selected yet.
     pub optional_groups: Option<Vec<String>>,
     pub build_dir: Option<tempfile::TempDir>,
+    pub nvidia: Option<NvidiaNotice>,
 }
 impl Installer {
     pub(crate) fn note(&self, message: std::fmt::Arguments<'_>) {

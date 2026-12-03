@@ -1094,6 +1094,7 @@ mod tests {
             runner: Box::new(ProcessRunner),
             optional_groups: None,
             build_dir: None,
+            nvidia: None,
         };
         let groups = vec![("firefox".into(), vec![]), ("docker".into(), vec![])];
         assert!(update_defaults(&installer, &groups).unwrap().is_empty());

@@ -167,6 +167,7 @@ fn entry() -> Result<()> {
         root: PathBuf::from("/"),
         backup: None,
         build_dir: None,
+        nvidia: None,
         optional_groups: None,
         runner: Box::new(ProcessRunner),
     };
