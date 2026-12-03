@@ -6,7 +6,8 @@ use crossterm::{
 use hype_install::{
     CommandOutput, Installer, ProcessRunner, Result, Runner,
     core::{
-        CONFIRM_TIMEOUT, FLOW_PHASES, InstallLock, PACKAGE_PHASES, PHASES, Phase, runtime_directory,
+        CONFIRM_TIMEOUT, FLOW_PHASES, InstallLock, PACKAGE_PHASES, PHASES, Phase, completion_hint,
+        runtime_directory,
     },
     error,
 };
@@ -214,6 +215,9 @@ pub fn run(
     ui.borrow_mut().keep_alive = None;
     if let Err(cause) = result {
         let mut ui = ui.borrow_mut();
+        if let Some(notice) = &installer.nvidia {
+            ui.log(&notice.message, true);
+        }
         if let Some(backup) = &installer.backup {
             ui.log(
                 &format!("Configuration backup: {}", backup.display()),
@@ -226,17 +230,21 @@ pub fn run(
             true,
         )?;
         ui.screen.leave()?;
+        if let Some(notice) = &installer.nvidia {
+            eprintln!("{}", notice.message);
+        }
         if let Some(backup) = &installer.backup {
             eprintln!("Configuration backup: {}", backup.display());
         }
         return Err(cause);
     }
 
-    let mut summary = String::from(match action {
-        Action::Packages => "Restart when ready if system components were upgraded.",
-        Action::Flow => "Log out and back in if Hype Flow was already running.",
-        Action::Install | Action::Update => "Reboot when ready, then select niri-session.",
-    });
+    let mut summary = match action {
+        Action::Packages => "Restart when ready if system components were upgraded.".to_owned(),
+        Action::Flow => "Log out and back in if Hype Flow was already running.".to_owned(),
+        Action::Install | Action::Update => completion_hint(installer.nvidia.as_ref()),
+    };
+    let reboot_unsafe = installer.nvidia.as_ref().is_some_and(|n| n.reboot_unsafe);
     if let Some(backup) = &installer.backup {
         summary.push_str(&format!("\nConfiguration backup: {}", backup.display()));
     }
@@ -246,7 +254,12 @@ pub fn run(
     let reboot = {
         let mut ui = ui.borrow_mut();
         ui.phase = Some(action.phases().len());
-        ui.finish(&format!("{} complete", action.title()), &summary, false)?
+        // A failed finish screen offers no reboot.
+        ui.finish(
+            &format!("{} complete", action.title()),
+            &summary,
+            reboot_unsafe,
+        )?
     };
     ui.borrow_mut().screen.leave()?;
     println!("{} complete. {summary}", action.title());

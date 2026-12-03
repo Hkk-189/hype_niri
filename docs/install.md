@@ -334,6 +334,40 @@ While Stealth is active, a green Stealth icon appears beside the Wi-Fi and Bluet
 
 This version requires a NetworkManager-managed Wi-Fi or Ethernet default IPv4 route and a Tor service account. The `stealth` group includes `tor`, `nftables`, and `polkit`. While active, host IPv4 TCP and DNS go through Tor; IPv6, other UDP, ICMP, and forwarded/container traffic are blocked. Tor's relay connections and DHCP still use the selected physical connection. Wi-Fi mode temporarily spoofs the MAC address and reconnects; Ethernet mode keeps its existing connection and MAC. If startup fails after the firewall is installed, run `stealth-stop` to recover it. Stealth is not a full IP VPN.
 
+### NVIDIA drivers
+
+The installer detects NVIDIA GPUs after installing packages and picks a driver by PCI device ID:
+
+| Device ID | Generation | Result |
+| --- | --- | --- |
+| `0x1E00` and above | Turing and newer (GTX 16, RTX 20 onwards) | `nvidia-open-dkms`, `nvidia-utils`, `libva-nvidia-driver` |
+| `0x1340` to `0x1DFF` | Maxwell, Pascal, Volta | `nvidia-580xx-dkms`, `nvidia-580xx-utils` (AUR) |
+| Below `0x1340` | Kepler and older | Keeps the open-source `nouveau` driver |
+
+The 580xx path has not been tested on real hardware.
+
+It changes nothing, and says why, when:
+
+- an NVIDIA driver is already installed (including one from NVIDIA's `.run` installer);
+- Secure Boot is on, because the driver would be unsigned and fail to load;
+- the GPUs need different drivers;
+- an installed kernel has no available headers package.
+
+It installs headers for every installed kernel, then checks with `dkms status` that the module was built for each one. If not, it removes the NVIDIA packages it added and the desktop install continues.
+
+Run only this step with:
+
+```bash
+./target/release/hype-install --source "$PWD" --phase nvidia
+```
+
+If the installer says **do not reboot**, run the command it prints. In general, recovery is:
+
+```bash
+sudo pacman -Rns <NVIDIA packages it added>
+sudo mkinitcpio -P
+```
+
 ### 8. Reboot Your System
 
 Reboot to apply system changes, including the login-manager switch if you selected it:
