@@ -265,7 +265,7 @@ pub fn run(
     if reboot {
         ProcessRunner.run("systemctl", &["reboot"])?;
     }
-    Ok(())
+    installer.nvidia_outcome()
 }
 
 struct TerminalOutput(Option<io::Stdout>);

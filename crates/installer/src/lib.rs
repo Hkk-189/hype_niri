@@ -84,7 +84,7 @@ pub fn shielded() -> bool {
 pub fn no_prompt<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
     let mut args = args.to_vec();
     match program {
-        "sudo" if args.first() != Some(&"-n") => args.insert(0, "-n"),
+        "sudo" if !args.contains(&"-n") && !args.contains(&"-S") => args.insert(0, "-n"),
         "yay" if !args.contains(&"--sudoflags") => {
             let at = 1.min(args.len());
             args.splice(at..at, ["--sudoflags", "-n"]);
@@ -156,6 +156,33 @@ impl Drop for KeepAlive {
 }
 
 static PLAIN_KEEP_ALIVE: std::sync::Mutex<Option<KeepAlive>> = std::sync::Mutex::new(None);
+/// Copies a command's output to the terminal and the log. If the terminal
+/// goes away, it keeps draining into the log: a closed pipe would kill the
+/// command, possibly halfway through a pacman transaction.
+fn copy_output(
+    mut input: impl Read,
+    mut terminal: impl Write,
+    log: std::sync::Arc<std::sync::Mutex<File>>,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    let mut shown = true;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if shown {
+            shown = terminal
+                .write_all(&buffer[..count])
+                .and_then(|()| terminal.flush())
+                .is_ok();
+        }
+        log.lock()
+            .map_err(|_| io::Error::other("Log lock failed"))?
+            .write_all(&buffer[..count])?;
+    }
+}
+
 pub struct ProcessRunner;
 impl ProcessRunner {
     fn read_input(prompt: &str, default: Option<&str>) -> Result<String> {
@@ -202,7 +229,6 @@ impl Runner for ProcessRunner {
     fn run_logged(&self, program: &str, args: &[&str], log: &Path) -> Result<()> {
         use std::{
             fs::OpenOptions,
-            io::Read,
             sync::{Arc, Mutex},
         };
         let file = Arc::new(Mutex::new(
@@ -220,27 +246,9 @@ impl Runner for ProcessRunner {
             .stderr
             .take()
             .ok_or_else(|| error("Missing command stderr"))?;
-        fn stream(
-            mut input: impl Read,
-            mut terminal: impl Write,
-            log: Arc<Mutex<std::fs::File>>,
-        ) -> io::Result<()> {
-            let mut buffer = [0u8; 4096];
-            loop {
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    return Ok(());
-                }
-                terminal.write_all(&buffer[..count])?;
-                terminal.flush()?;
-                log.lock()
-                    .map_err(|_| io::Error::other("Log lock failed"))?
-                    .write_all(&buffer[..count])?;
-            }
-        }
         let log_out = file.clone();
-        let out = std::thread::spawn(move || stream(stdout, io::stdout(), log_out));
-        let err = std::thread::spawn(move || stream(stderr, io::stderr(), file));
+        let out = std::thread::spawn(move || copy_output(stdout, io::stdout(), log_out));
+        let err = std::thread::spawn(move || copy_output(stderr, io::stderr(), file));
         let status = child.wait()?;
         for thread in [out, err] {
             thread
@@ -262,6 +270,9 @@ impl Runner for ProcessRunner {
         })
     }
     fn run(&self, program: &str, args: &[&str]) -> Result<()> {
+        if shielded() {
+            return self.run_logged(program, args, Path::new("/dev/null"));
+        }
         let status = spawn_command(program, args).status()?;
         if status.success() {
             Ok(())
@@ -331,6 +342,14 @@ pub struct Installer {
     pub nvidia: Option<NvidiaNotice>,
 }
 impl Installer {
+    /// Fails when the NVIDIA rollback failed, so `hype install && reboot`
+    /// cannot reboot into a half-installed driver.
+    pub fn nvidia_outcome(&self) -> Result<()> {
+        match &self.nvidia {
+            Some(notice) if notice.reboot_unsafe => Err(error(notice.message.clone())),
+            _ => Ok(()),
+        }
+    }
     pub(crate) fn note(&self, message: std::fmt::Arguments<'_>) {
         self.runner.message(message, false);
     }
@@ -417,6 +436,71 @@ mod tests {
         set_shielded(false);
         assert_ne!(shielded, own, "Ctrl+C would still reach the command");
         assert_eq!(group(&ProcessRunner), own);
+    }
+    #[test]
+    fn lost_terminal_keeps_draining_command_output_into_the_log() {
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let file = std::sync::Arc::new(std::sync::Mutex::new(log.reopen().unwrap()));
+        let output = vec![b'x'; 64 * 1024];
+        copy_output(output.as_slice(), Gone, file).unwrap();
+        assert_eq!(std::fs::read(log.path()).unwrap(), output);
+    }
+    #[test]
+    fn shielded_run_does_not_write_to_the_terminal_directly() {
+        let own = std::fs::metadata("/proc/self/fd/1").unwrap();
+        let seen = tempfile::NamedTempFile::new().unwrap();
+        let script = format!("stat -L -c %d:%i /proc/$$/fd/1 > {}", seen.path().display());
+        set_shielded(true);
+        let result = ProcessRunner.run("sh", &["-c", &script]);
+        set_shielded(false);
+        result.unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let inherited = format!("{}:{}", own.dev(), own.ino());
+        let child = std::fs::read_to_string(seen.path()).unwrap();
+        assert_ne!(
+            child.trim(),
+            inherited,
+            "a tostop terminal would suspend it"
+        );
+    }
+    #[test]
+    fn sudo_reading_the_password_from_stdin_is_not_made_non_interactive() {
+        let args = ["-S", "-p", "Password:", "-v"];
+        assert_eq!(no_prompt("sudo", &args), args);
+    }
+    #[test]
+    fn unsafe_nvidia_state_fails_the_run() {
+        let mut installer = Installer {
+            source: PathBuf::new(),
+            home: PathBuf::new(),
+            root: PathBuf::new(),
+            backup: None,
+            runner: Box::new(ProcessRunner),
+            optional_groups: None,
+            build_dir: None,
+            nvidia: None,
+        };
+        assert!(installer.nvidia_outcome().is_ok());
+        installer.nvidia = Some(NvidiaNotice {
+            message: "kept nouveau".into(),
+            reboot_unsafe: false,
+        });
+        assert!(installer.nvidia_outcome().is_ok());
+        installer.nvidia = Some(NvidiaNotice {
+            message: "do not reboot".into(),
+            reboot_unsafe: true,
+        });
+        let failure = installer.nvidia_outcome().unwrap_err().to_string();
+        assert!(failure.contains("do not reboot"), "{failure}");
     }
     #[test]
     fn shielded_sudo_and_yay_never_prompt() {

@@ -300,10 +300,14 @@ impl Installer {
             .copied()
             .filter(|name| !before.contains(*name))
             .collect();
-        let mut recovery = format!(
-            "sudo pacman -Rns $(pacman -Qq {}); sudo mkinitcpio -P",
-            candidates.join(" ")
-        );
+        let mut recovery = if candidates.is_empty() {
+            "sudo mkinitcpio -P".to_owned()
+        } else {
+            format!(
+                "sudo pacman -Rns $(pacman -Qq {}); sudo mkinitcpio -P",
+                candidates.join(" ")
+            )
+        };
         let removed = self.installed_packages().and_then(|after| {
             let added: Vec<_> = after
                 .difference(before)
@@ -890,6 +894,22 @@ mod tests {
                 "{message}"
             );
         }
+    }
+    #[test]
+    fn recovery_never_suggests_removing_every_package() {
+        let mut f = Fixture::card("0x28e0");
+        let all = "base\nlibva-nvidia-driver\nnvidia-open-dkms\nnvidia-utils\n";
+        f.reply("pacman -Qq", 0, all);
+        f.reply("pacman -Qq", 1, "");
+        f.fail(DRIVER);
+        f.setup();
+        let message = &f.notice().message;
+        assert!(!message.contains("$(pacman -Qq )"), "{message}");
+        assert!(!message.contains("pacman -Rns"), "{message}");
+        assert!(
+            message.contains("First run: sudo mkinitcpio -P"),
+            "{message}"
+        );
     }
     #[test]
     fn skip_records_notice() {

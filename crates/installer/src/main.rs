@@ -241,10 +241,7 @@ fn entry() -> Result<()> {
                 installer.optional_groups = Some(groups);
             }
             installer.run_phase(&name)?;
-            match &installer.nvidia {
-                Some(notice) if notice.reboot_unsafe => Err(error(notice.message.clone())),
-                _ => Ok(()),
-            }
+            installer.nvidia_outcome()
         }
         Mode::Help => unreachable!(),
     }
