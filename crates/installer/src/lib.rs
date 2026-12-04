@@ -111,36 +111,29 @@ pub fn spawn_command(program: &str, args: &[&str]) -> Command {
 
 /// Renews the sudo login every minute until dropped.
 pub struct KeepAlive {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl KeepAlive {
     pub fn start() -> Self {
-        use std::sync::atomic::Ordering;
-        const POLL: std::time::Duration = std::time::Duration::from_millis(100);
-        const SUDO_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (stop, wait) = channel::<()>();
         let thread = std::thread::spawn(move || {
-            let mut waited = std::time::Duration::ZERO;
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(POLL);
-                waited += POLL;
-                if waited >= SUDO_REFRESH {
-                    waited = std::time::Duration::ZERO;
-                    let _ = Command::new("sudo")
-                        .args(["-n", "-v"])
-                        .process_group(0)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+            while let Err(RecvTimeoutError::Timeout) =
+                wait.recv_timeout(std::time::Duration::from_secs(60))
+            {
+                let _ = Command::new("sudo")
+                    .args(["-n", "-v"])
+                    .process_group(0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
         });
         Self {
-            stop,
+            stop: Some(stop),
             thread: Some(thread),
         }
     }
@@ -148,7 +141,8 @@ impl KeepAlive {
 
 impl Drop for KeepAlive {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Closing the channel wakes the thread at once.
+        self.stop.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

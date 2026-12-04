@@ -307,8 +307,6 @@ struct Screen {
     terminal: TerminalBackend,
     active: bool,
     interrupted: Arc<AtomicBool>,
-    /// Set while recovery runs: interrupts are remembered but not acted on.
-    cleaning: std::cell::Cell<bool>,
     signals: Vec<signal_hook::SigId>,
 }
 
@@ -318,7 +316,6 @@ impl Screen {
             terminal: Terminal::new(CrosstermBackend::new(TerminalOutput(Some(io::stdout()))))?,
             active: false,
             interrupted: Arc::new(AtomicBool::new(false)),
-            cleaning: Default::default(),
             signals: Vec::new(),
         };
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -352,7 +349,8 @@ impl Screen {
     }
 
     fn check_interrupt(&self) -> Result<()> {
-        if self.cleaning.get() {
+        // While shielded, interrupts are remembered but not acted on.
+        if hype_install::shielded() {
             return Ok(());
         }
         if self.interrupted.load(Ordering::Relaxed) {
@@ -836,7 +834,7 @@ impl TuiRunner {
                         .map_err(Into::into)
                         .and_then(|()| ui.draw(view::Page::Progress(view::Prompt::Working)));
                     // A lost terminal must not stop recovery.
-                    if !ui.screen.cleaning.get() {
+                    if !hype_install::shielded() {
                         shown?;
                     }
                 }
@@ -855,7 +853,7 @@ impl TuiRunner {
                 match key {
                     Ok(Some(key)) => self.0.borrow_mut().navigate_log(key),
                     Ok(None) => {}
-                    Err(_) if self.0.borrow().screen.cleaning.get() => std::thread::sleep(POLL),
+                    Err(_) if hype_install::shielded() => std::thread::sleep(POLL),
                     Err(_) => {
                         unsafe { libc::kill(0, libc::SIGINT) };
                         self.0
@@ -1042,7 +1040,6 @@ impl Runner for TuiRunner {
     }
 
     fn shield(&self, active: bool) -> Result<()> {
-        self.0.borrow().screen.cleaning.set(active);
         hype_install::set_shielded(active);
         Ok(())
     }

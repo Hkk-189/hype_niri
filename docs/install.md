@@ -346,6 +346,8 @@ The installer detects NVIDIA GPUs after installing packages and picks a driver b
 
 The 580xx path has not been tested on real hardware.
 
+This is the `hardware-nvidia` extra, ticked by default on a new install. Untick it to manage the driver yourself. `hype update` keeps your saved choice, so an existing install only gets it once you tick it in the update checklist or run `--phase nvidia` (below).
+
 It changes nothing, and says why, when:
 
 - an NVIDIA driver is already installed (including one from NVIDIA's `.run` installer);

@@ -60,4 +60,5 @@ elif [[ $scenario == hangup-during-build ]]; then
 else
     cmd="$setup $phase; $report"
 fi
-docker run "${args[@]}" hype-nvidia-sim bash -c "$cmd"
+# The packages phase syncs before NVIDIA runs; a cached image may be days old.
+docker run "${args[@]}" hype-nvidia-sim bash -c "sudo pacman -Syu --noconfirm >/dev/null 2>&1; $cmd"

@@ -195,6 +195,9 @@ impl Installer {
     /// Installs the matching NVIDIA driver. A driver problem is recorded in
     /// `self.nvidia` and never fails the desktop install.
     pub fn setup_nvidia(&mut self) -> Result<()> {
+        if !self.selected("hardware-nvidia") {
+            return Ok(());
+        }
         let outcome = self.nvidia_decision().and_then(|decision| match decision {
             Decision::NoGpu => Ok(None),
             Decision::Skip(reason) => Ok(Some(notice(reason))),
@@ -447,7 +450,7 @@ mod tests {
                 backup: None,
                 build_dir: None,
                 nvidia: None,
-                optional_groups: Some(Vec::new()),
+                optional_groups: Some(vec!["hardware-nvidia".into()]),
                 runner: Box::new(Fake(state.clone())),
             };
             Self {
@@ -606,6 +609,14 @@ mod tests {
         let f = Fixture::card("0x28e0");
         f.file(SECURE_BOOT, &[6, 0, 0, 0, 0]);
         f.installs(Driver::Open);
+    }
+    #[test]
+    fn unticked_group_changes_nothing() {
+        let mut f = Fixture::card("0x28e0");
+        f.installer.optional_groups = Some(Vec::new());
+        f.installer.setup_nvidia().unwrap();
+        assert!(f.state.borrow().calls.is_empty());
+        assert!(f.installer.nvidia.is_none());
     }
     #[test]
     fn missing_headers_skip() {
