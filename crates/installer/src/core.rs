@@ -411,7 +411,7 @@ impl Installer {
         if self.selected("hype-flow") {
             println!("  Alt+Space starts or finishes dictation with the default shortcut.");
         }
-        Ok(())
+        self.nvidia_outcome()
     }
 
     pub fn run_plain_package_update(&mut self) -> Result<()> {
